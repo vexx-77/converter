@@ -8,7 +8,7 @@ from telebot.apihelper import ApiTelegramException
 import ui
 from bot import bot
 from config import MAX_DOWNLOAD
-from convert import AUDIO_EXT, IMAGE_EXT, VIDEO_EXT
+from convert import AUDIO_EXT, IMAGE_EXT, TGS_OK, VIDEO_EXT
 from util import new_session, safe_name
 
 MIME_AUDIO = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac",
@@ -65,8 +65,11 @@ def session_from_message(m, uid):
     elif ct == "sticker":
         st = m.sticker
         if st.is_animated:
-            return None
-        if st.is_video:
+            if not TGS_OK:
+                return None
+            s = dict(kind="anim", file_id=st.file_id, size=st.file_size, width=st.width, height=st.height,
+                     name="sticker.tgs", stem="sticker", ext="tgs", tgs=True)
+        elif st.is_video:
             s = dict(kind="anim", file_id=st.file_id, size=st.file_size, width=st.width, height=st.height,
                      name="sticker.webm", stem="sticker", ext="webm")
         else:
@@ -77,7 +80,11 @@ def session_from_message(m, uid):
         ext = _ext(d.file_name, d.mime_type)
         mime = d.mime_type or ""
         common = dict(file_id=d.file_id, size=d.file_size, name=d.file_name, stem=_stem(d.file_name, "file"), ext=ext)
-        if mime == "image/gif" or ext == "gif":
+        if ext == "tgs" or mime == "application/x-tgsticker":
+            if not TGS_OK:
+                return None
+            s = dict(kind="anim", tgs=True, **common)
+        elif mime == "image/gif" or ext == "gif":
             s = dict(kind="anim", **common)
         elif mime.startswith("video/") or ext in VIDEO_EXT:
             s = dict(kind="video", **common)

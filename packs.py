@@ -6,7 +6,7 @@ import zipfile
 
 from bot import bot
 from cards import _edit, reply_params, show
-from convert import ConvError, probe, to_image, to_video
+from convert import TGS_OK, ConvError, probe, to_image, to_tgs, to_video
 from util import esc, new_job_dir, new_session, remove_path, safe_name
 
 ZIP_PART = 45 * 1024 * 1024    # запас до лимита отправки в 50 МБ
@@ -19,7 +19,7 @@ def open_pack(m, name, is_emoji):
     except Exception as e:
         logging.error("Пак %s: %s", name, e)
         return None
-    valid = [x for x in st.stickers if not x.is_animated]
+    valid = [x for x in st.stickers if TGS_OK or not x.is_animated]
     return new_session(kind="pack", uid=m.from_user.id, chat_id=m.chat.id, msg_id=m.message_id, card_id=None,
                        pack_name=name, pack_title=st.title or name, count=len(valid),
                        skipped=len(st.stickers) - len(valid), is_emoji=is_emoji, stem=name)
@@ -31,7 +31,7 @@ def run(s, mode):
     skipped, files = 0, []
     try:
         st = bot.get_sticker_set(s["pack_name"])
-        items = [x for x in st.stickers if not x.is_animated]
+        items = [x for x in st.stickers if TGS_OK or not x.is_animated]
         total, last = len(items), 0.0
         for i, stk in enumerate(items, 1):
             try:
@@ -60,14 +60,16 @@ def run(s, mode):
 
 def _one(stk, idx, workdir, mode):
     info = bot.get_file(stk.file_id)
-    ext = os.path.splitext(info.file_path)[1] or (".webm" if stk.is_video else ".webp")
+    ext = os.path.splitext(info.file_path)[1] or (".tgs" if stk.is_animated else ".webm" if stk.is_video else ".webp")
     raw = os.path.join(workdir, f"raw_{idx}{ext}")
     with open(raw, "wb") as f:
         f.write(bot.download_file(info.file_path))
     name = f"{idx:03d}"
     if mode == "orig":
         return raw, name + ext
-    if stk.is_video:
+    if stk.is_animated:
+        res = to_tgs(raw, workdir, name, "gif")
+    elif stk.is_video:
         res = to_video(raw, workdir, name, "mp4", probe(raw))
     else:
         res = to_image(raw, workdir, name, "png", trim=True)

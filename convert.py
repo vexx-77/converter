@@ -1,16 +1,34 @@
 """Конвертация: ffmpeg (аудио/видео) и Pillow (изображения)."""
+import gc
 import json
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
+import time
 
 from PIL import Image, ImageOps
 
-from config import FFMPEG_TIMEOUT, MAX_JOBS, MAX_UPLOAD
+from config import FFMPEG_TIMEOUT, MAX_JOBS, MAX_UPLOAD, MEM_LIMIT_MB, MEM_WAIT, MIN_FREE_MB
 from util import safe_name
 
+try:
+    import resource
+except ImportError:      # не Linux
+    resource = None
+
+try:
+    from rlottie_python import LottieAnimation
+    TGS_OK = True
+except Exception:        # библиотека не установлена или нет сборки под платформу
+    LottieAnimation = None
+    TGS_OK = False
+
+Image.MAX_IMAGE_PIXELS = 80_000_000     # защита от «бомб» с огромным разрешением
 _sem = threading.Semaphore(MAX_JOBS)
+NO_MEM = "Не хватило оперативной памяти. Попробуй файл поменьше или повтори позже."
 
 
 class ConvError(Exception):
@@ -48,19 +66,66 @@ LABELS = {"mp3": "MP3", "m4a": "M4A", "wav": "WAV", "flac": "FLAC", "ogg": "OGG"
           "pdf": "PDF", "ico": "ICO", "sticker": "Стикер", "note": "Кружок", "frame": "Кадр PNG"}
 
 
+# ---------- память ----------
+def free_mb():
+    """Свободная память в МБ с учётом лимита контейнера (cgroup); None, если узнать нельзя."""
+    vals = []
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    vals.append(int(line.split()[1]) // 1024)
+    except OSError:
+        pass
+    for lim, cur in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                     ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            m = int(open(lim).read().strip())
+            if m < 1 << 50:
+                vals.append((m - int(open(cur).read().strip())) // (1024 * 1024))
+        except (OSError, ValueError):
+            pass
+    return min(vals) if vals else None
+
+
+def wait_for_memory():
+    """Ждёт, пока на хосте освободится память; если не дождался, отказывает вежливо."""
+    end = time.time() + MEM_WAIT
+    while True:
+        f = free_mb()
+        if f is None or f >= MIN_FREE_MB:
+            return
+        if time.time() > end:
+            logging.warning("Мало памяти: свободно %s МБ", f)
+            raise ConvError("Сервер сейчас перегружен по памяти. Повтори чуть позже.")
+        time.sleep(3)
+
+
+def _limit_child():
+    if resource and MEM_LIMIT_MB:
+        lim = MEM_LIMIT_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+
+
 # ---------- ffmpeg ----------
 def run_ff(args, timeout=None):
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + args
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + args[:-1] + ["-threads", "2"] + args[-1:]
     with _sem:
+        wait_for_memory()
         try:
             p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                               timeout=timeout or FFMPEG_TIMEOUT)
+                               timeout=timeout or FFMPEG_TIMEOUT, preexec_fn=_limit_child if resource else None)
         except subprocess.TimeoutExpired:
             raise ConvError("Обработка заняла слишком много времени и была остановлена.")
         except FileNotFoundError:
             raise ConvError("На сервере не найден ffmpeg.")
+        except MemoryError:
+            raise ConvError(NO_MEM)
     if p.returncode != 0:
-        logging.error("ffmpeg: %s", (p.stderr or "")[-500:])
+        err = (p.stderr or "")[-500:]
+        logging.error("ffmpeg (код %s): %s", p.returncode, err)
+        if p.returncode in (-9, -11) or any(x in err for x in ("Cannot allocate memory", "Out of memory", "failed to map segment")):
+            raise ConvError(NO_MEM)
         raise ConvError("Не удалось обработать файл. Возможно, формат повреждён или не поддерживается.")
 
 
@@ -222,11 +287,14 @@ def _flat(im):
 
 
 def to_image(src, workdir, name, target, trim=False):
+    wait_for_memory()
     try:
         im = ImageOps.exif_transpose(Image.open(src))
         im.load()
+    except MemoryError:
+        raise ConvError(NO_MEM)
     except Exception:
-        raise ConvError("Не удалось открыть изображение.")
+        raise ConvError("Не удалось открыть изображение (или оно слишком большое).")
     if trim:
         bbox = im.convert("RGBA").getchannel("A").getbbox()
         if bbox:
@@ -256,17 +324,104 @@ def to_image(src, workdir, name, target, trim=False):
             im = im.convert("RGBA")
             im.thumbnail((512, 512))
             im.save(out, "WEBP", lossless=True)
+    except MemoryError:
+        raise ConvError(NO_MEM)
     except Exception as e:
         logging.error("Pillow: %s", e)
         raise ConvError("Не удалось сохранить изображение в этом формате.")
+    finally:
+        del im
+        gc.collect()
     _check(out)
     return {"path": out, "send": "sticker" if target == "sticker" else "document"}
+
+
+# ---------- TGS (анимированные стикеры и эмодзи) ----------
+TGS_TARGETS = ("gif", "webm", "mp4", "frame")
+
+
+def _tgs_open(src):
+    if not TGS_OK:
+        raise ConvError("Поддержка TGS не установлена на сервере.")
+    try:
+        return LottieAnimation.from_tgs(src)
+    except Exception:
+        raise ConvError("Не удалось прочитать TGS-файл.")
+
+
+def to_tgs(src, workdir, name, target):
+    """Кадры рисуются по одному прямо на диск, поэтому память почти не растёт с длиной анимации."""
+    wait_for_memory()
+    anim = _tgs_open(src)
+    try:
+        if target == "frame":
+            out = _out(workdir, name, "png")
+            n = anim.lottie_animation_get_totalframe()
+            anim.render_pillow_frame(n // 2, width=512, height=512).save(out, "PNG")
+            _check(out)
+            return {"path": out, "send": "document"}
+
+        total = max(1, anim.lottie_animation_get_totalframe())
+        fps = anim.lottie_animation_get_framerate() or 30
+        step = max(1, round(fps / 30))
+        if total / fps > 10:
+            raise ConvError("Анимация длиннее 10 секунд, это слишком много.")
+        frames = tempfile.mkdtemp(prefix="frames_", dir=workdir)
+        white = target == "mp4"           # у MP4 нет прозрачности: фон белый
+        for i, fr in enumerate(range(0, total, step)):
+            im = anim.render_pillow_frame(fr, width=512, height=512)
+            if white:
+                bg = Image.new("RGB", im.size, "white")
+                bg.paste(im, mask=im.getchannel("A"))
+                im = bg
+            im.save(os.path.join(frames, f"{i:05d}.png"))
+            del im
+    except MemoryError:
+        raise ConvError(NO_MEM)
+    finally:
+        try:
+            anim.lottie_animation_destroy()
+        except Exception:
+            pass
+        del anim
+        gc.collect()
+
+    try:
+        return _encode_tgs(frames, f"{fps / step:.3f}", workdir, name, target)
+    finally:
+        shutil.rmtree(frames, ignore_errors=True)
+
+
+def _encode_tgs(frames, rate, workdir, name, target):
+    pattern = os.path.join(frames, "%05d.png")
+    if target == "gif":
+        out = _out(workdir, name, "gif")
+        vf = "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=alpha_threshold=128"
+        run_ff(["-framerate", rate, "-i", pattern, "-vf", vf, "-loop", "0", out])
+        send = "animation"
+    elif target == "webm":
+        out = _out(workdir, name, "webm")
+        run_ff(["-framerate", rate, "-i", pattern, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0",
+                "-crf", "32", "-deadline", "good", "-cpu-used", "5", "-auto-alt-ref", "0", out])
+        send = "document"
+    else:
+        out = _out(workdir, name, "mp4")
+        run_ff(["-framerate", rate, "-i", pattern, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", out])
+        send = "video"
+    _check(out)
+    m = probe(out)
+    return {"path": out, "send": send, "duration": int(m["duration"]), "width": m["width"], "height": m["height"]}
 
 
 # ---------- общая точка входа ----------
 def convert(s, src, workdir, target):
     """s — сессия, src — скачанный файл, target — id цели. Возвращает dict для отправки."""
     kind, name = s["kind"], s["stem"]
+    if s.get("tgs"):
+        if target not in TGS_TARGETS:
+            raise ConvError("Этот формат недоступен для TGS.")
+        return to_tgs(src, workdir, name, target)
     if kind == "image":
         return to_image(src, workdir, name, target, trim=s.get("trim", False))
     info = probe(src)

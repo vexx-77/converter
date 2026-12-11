@@ -37,7 +37,7 @@ HELP_TEXT = (
 )
 
 KIND_TITLE = {"audio": "АУДИО", "voice": "ГОЛОСОВОЕ", "video": "ВИДЕО", "anim": "GIF / АНИМАЦИЯ",
-              "image": "ИЗОБРАЖЕНИЕ", "pack": "СТИКЕРПАК"}
+              "image": "ИЗОБРАЖЕНИЕ", "pack": "СТИКЕРПАК", "tgs": "АНИМИРОВАННЫЙ СТИКЕР"}
 
 
 def kb(*rows):
@@ -62,6 +62,8 @@ def grid(s, ids, per_row=3):
 
 
 def kind_key(s):
+    if s.get("tgs"):
+        return "tgs"
     return "voice" if (s["kind"] == "audio" and s.get("voice")) else s["kind"]
 
 
@@ -98,10 +100,8 @@ def render(s, screen="main", note=None):
 
     if k == "pack":
         lines = [f"Название: {esc(s['pack_title'])}", f"Стикеров: {s['count']}"]
-        if s.get("skipped"):
-            lines.append(f"Анимированных TGS (будут пропущены): {s['skipped']}")
         return (f"<b>{title}</b>\n<blockquote>{chr(10).join(lines)}</blockquote>\n"
-                f"<i>Что положить в архив: PNG и MP4 или оригинальные WEBP и WEBM.</i>{tail}",
+                f"<i>Что положить в архив: PNG, MP4 и GIF (для анимированных) или оригиналы.</i>{tail}",
                 kb([b(s, "PNG и MP4", "pk:conv"), b(s, "Оригиналы", "pk:orig")], [close_btn(s)]))
 
     if s.get("too_big"):
@@ -127,6 +127,9 @@ def render(s, screen="main", note=None):
                     [b(s, "GIF", "to:gif"), b(s, "Кружок", "to:note")],
                     [b(s, "Стикер", "to:sticker"), b(s, "Кадр PNG", "to:frame")]]
             text = "Выбери, что получить."
+        elif s.get("tgs"):
+            rows = grid(s, ["gif", "webm", "mp4"]) + [[b(s, "Кадр PNG", "to:frame")]]
+            text = "Выбери формат. WEBM сохраняет прозрачность полностью, GIF только простую, у MP4 фон белый."
         elif k == "anim":
             rows = grid(s, ["mp4", "webm", "mkv"]) + [[b(s, "Стикер", "to:sticker"), b(s, "Кружок", "to:note")],
                                                       [b(s, "Кадр PNG", "to:frame")]]
