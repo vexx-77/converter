@@ -1,0 +1,293 @@
+"""Конвертация: ffmpeg (аудио/видео) и Pillow (изображения)."""
+import json
+import logging
+import os
+import subprocess
+import threading
+
+from PIL import Image, ImageOps
+
+from config import FFMPEG_TIMEOUT, MAX_JOBS, MAX_UPLOAD
+from util import safe_name
+
+_sem = threading.Semaphore(MAX_JOBS)
+
+
+class ConvError(Exception):
+    """Ошибка, текст которой можно показать пользователю."""
+
+
+# ---------- таблицы форматов ----------
+AUDIO_FMT = {          # id: (расширение, аргументы кодека)
+    "mp3": ("mp3", ["-c:a", "libmp3lame", "-b:a", "192k"]),
+    "m4a": ("m4a", ["-c:a", "aac", "-b:a", "192k"]),
+    "wav": ("wav", ["-c:a", "pcm_s16le"]),
+    "flac": ("flac", ["-c:a", "flac"]),
+    "ogg": ("ogg", ["-c:a", "libvorbis", "-q:a", "5"]),
+    "opus": ("opus", ["-c:a", "libopus", "-b:a", "96k"]),
+    "voice": ("ogg", ["-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-application", "voip"]),
+}
+VIDEO_FMT = {
+    "mp4": ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]),
+    "mkv": ("mkv", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k"]),
+    "mov": ("mov", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k"]),
+    "webm": ("webm", ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "33", "-deadline", "good", "-cpu-used", "5",
+                      "-row-mt", "1", "-c:a", "libopus", "-b:a", "96k"]),
+    "avi": ("avi", ["-c:v", "mpeg4", "-q:v", "4", "-c:a", "libmp3lame", "-b:a", "160k"]),
+}
+IMAGE_FMT = ("png", "jpg", "webp", "bmp", "tiff", "gif", "pdf", "ico")
+TAG_FMT = {"mp3", "m4a", "flac", "ogg", "opus", "wav"}   # где можно менять теги
+COVER_FMT = {"mp3", "m4a", "flac"}                       # где можно менять обложку
+AUDIO_EXT = {"mp3", "m4a", "wav", "flac", "ogg", "oga", "opus", "aac", "wma", "amr", "aiff", "aif", "ac3", "mka"}
+VIDEO_EXT = {"mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "m4v", "3gp", "ts", "mpg", "mpeg"}
+IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "ico", "ppm", "tga"}
+
+LABELS = {"mp3": "MP3", "m4a": "M4A", "wav": "WAV", "flac": "FLAC", "ogg": "OGG", "opus": "OPUS",
+          "voice": "Голосовое", "mp4": "MP4", "mkv": "MKV", "mov": "MOV", "webm": "WEBM", "avi": "AVI",
+          "png": "PNG", "jpg": "JPG", "webp": "WEBP", "bmp": "BMP", "tiff": "TIFF", "gif": "GIF",
+          "pdf": "PDF", "ico": "ICO", "sticker": "Стикер", "note": "Кружок", "frame": "Кадр PNG"}
+
+
+# ---------- ffmpeg ----------
+def run_ff(args, timeout=None):
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"] + args
+    with _sem:
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                               timeout=timeout or FFMPEG_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise ConvError("Обработка заняла слишком много времени и была остановлена.")
+        except FileNotFoundError:
+            raise ConvError("На сервере не найден ffmpeg.")
+    if p.returncode != 0:
+        logging.error("ffmpeg: %s", (p.stderr or "")[-500:])
+        raise ConvError("Не удалось обработать файл. Возможно, формат повреждён или не поддерживается.")
+
+
+def probe(path):
+    """Краткая информация о файле через ffprobe; при сбое возвращает пустые значения."""
+    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": None, "has_video": None, "tags": {}}
+    try:
+        p = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+                           capture_output=True, text=True, timeout=30)
+        data = json.loads(p.stdout or "{}")
+    except Exception:
+        return info
+    streams = data.get("streams", [])
+    info["has_audio"] = any(s.get("codec_type") == "audio" for s in streams)
+    vids = [s for s in streams if s.get("codec_type") == "video"
+            and not s.get("disposition", {}).get("attached_pic")]
+    info["has_video"] = bool(vids)
+    if vids:
+        info["width"], info["height"] = vids[0].get("width", 0), vids[0].get("height", 0)
+    fmt = data.get("format", {})
+    try:
+        info["duration"] = float(fmt.get("duration") or 0)
+    except ValueError:
+        pass
+    info["tags"] = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    return info
+
+
+def _out(workdir, name, ext):
+    """Результаты лежат в подпапке, чтобы не совпасть по имени с исходником."""
+    folder = os.path.join(workdir, "out")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, f"{safe_name(name)}.{ext}")
+
+
+def _check(path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise ConvError("Получился пустой файл.")
+    if os.path.getsize(path) > MAX_UPLOAD:
+        raise ConvError("Результат больше 50 МБ, Telegram не даёт боту отправить такой файл.")
+
+
+# ---------- аудио ----------
+def to_audio(src, workdir, name, target, info):
+    if info.get("has_audio") is False:
+        raise ConvError("В файле нет звуковой дорожки.")
+    ext, codec = AUDIO_FMT[target]
+    out = _out(workdir, name, ext)
+    args = ["-i", src, "-vn", "-map", "0:a:0", "-map_metadata", "0"] + codec
+    if target == "voice":
+        args += ["-ar", "48000", "-t", "3600"]
+    run_ff(args + [out])
+    _check(out)
+    meta = probe(out)
+    return {"path": out, "send": "voice" if target == "voice" else "audio", "duration": int(meta["duration"]),
+            "title": info["tags"].get("title"), "performer": info["tags"].get("artist")}
+
+
+def retag(src, workdir, ext, title, performer, album, cover, drop_cover):
+    """Новые теги. Имя файла = «Автор - Название», как и теги, чтобы плееры показывали одно и то же."""
+    name = f"{performer} - {title}" if performer else title
+    out = _out(workdir, name, ext)
+    args = ["-i", src]
+    use_cover = bool(cover) and ext in COVER_FMT
+    if use_cover:
+        args += ["-i", cover]
+    args += ["-map", "0:a:0"]
+    if use_cover:
+        args += ["-map", "1:v:0"]
+    elif not drop_cover and ext in COVER_FMT:
+        args += ["-map", "0:v?"]
+    args += ["-c", "copy", "-map_metadata", "0",
+             "-metadata", f"title={title}", "-metadata", f"artist={performer or ''}",
+             "-metadata", f"album={album or ''}"]
+    if ext == "mp3":
+        args += ["-id3v2_version", "3"]
+    if (use_cover or not drop_cover) and ext in COVER_FMT:
+        args += ["-disposition:v:0", "attached_pic"]
+    run_ff(args + [out])
+    _check(out)
+    return {"path": out, "send": "audio", "duration": int(probe(out)["duration"]), "title": title,
+            "performer": performer or None, "name": name}
+
+
+def make_cover(src_image, dst):
+    """Обложка: JPG не больше 1000 px по стороне."""
+    try:
+        im = ImageOps.exif_transpose(Image.open(src_image))
+        im = _flat(im)
+        im.thumbnail((1000, 1000))
+        im.save(dst, "JPEG", quality=90)
+    except Exception:
+        raise ConvError("Не удалось прочитать изображение для обложки.")
+    return dst
+
+
+# ---------- видео ----------
+_EVEN = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def to_video(src, workdir, name, target, info, is_gif=False):
+    ext, codec = VIDEO_FMT[target]
+    out = _out(workdir, name, ext)
+    args = ["-i", src, "-map", "0:v:0", "-map", "0:a:0?", "-vf", _EVEN, "-pix_fmt", "yuv420p"] + codec
+    run_ff(args + [out])
+    _check(out)
+    m = probe(out)
+    return {"path": out, "send": "animation" if (is_gif and target == "mp4") else "video",
+            "duration": int(m["duration"]), "width": m["width"], "height": m["height"]}
+
+
+def to_gif(src, workdir, name, info):
+    out = _out(workdir, name, "gif")
+    vf = "fps=15,scale='min(480,iw)':-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+    run_ff(["-i", src, "-t", "15", "-vf", vf, "-loop", "0", out])
+    _check(out)
+    return {"path": out, "send": "animation"}
+
+
+def to_note(src, workdir, name, info):
+    out = _out(workdir, name, "mp4")
+    vf = "crop='min(iw,ih)':'min(iw,ih)',scale=384:384,format=yuv420p"
+    run_ff(["-i", src, "-t", "60", "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf, "-c:v", "libx264",
+            "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out])
+    _check(out)
+    return {"path": out, "send": "note", "duration": int(min(probe(out)["duration"], 60))}
+
+
+def to_video_sticker(src, workdir, name, info):
+    """Видеостикер Telegram: webm VP9, до 512 px, до 3 секунд, до 256 КБ, без звука."""
+    out = _out(workdir, name, "webm")
+    vf = "fps=30,scale=512:512:force_original_aspect_ratio=decrease"
+    for crf in ("30", "38", "46"):
+        run_ff(["-i", src, "-t", "3", "-an", "-vf", vf, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                "-b:v", "0", "-crf", crf, out])
+        if os.path.exists(out) and os.path.getsize(out) <= 256 * 1024:
+            break
+    _check(out)
+    return {"path": out, "send": "sticker"}
+
+
+def to_frame(src, workdir, name, info):
+    out = _out(workdir, name, "png")
+    ss = min(1.0, (info.get("duration") or 0) / 2)
+    run_ff(["-ss", f"{ss:.2f}", "-i", src, "-frames:v", "1", out])
+    _check(out)
+    return {"path": out, "send": "document"}
+
+
+# ---------- изображения ----------
+def _flat(im):
+    """Прозрачность заменяется белым фоном (для JPG, BMP, PDF)."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, "white")
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return im.convert("RGB")
+
+
+def to_image(src, workdir, name, target, trim=False):
+    try:
+        im = ImageOps.exif_transpose(Image.open(src))
+        im.load()
+    except Exception:
+        raise ConvError("Не удалось открыть изображение.")
+    if trim:
+        bbox = im.convert("RGBA").getchannel("A").getbbox()
+        if bbox:
+            im = im.crop(bbox)
+    ext = "jpg" if target == "jpg" else ("webp" if target == "sticker" else target)
+    out = _out(workdir, name, ext)
+    try:
+        if target == "png":
+            im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB").save(out, "PNG")
+        elif target == "jpg":
+            _flat(im).save(out, "JPEG", quality=95)
+        elif target == "webp":
+            im.convert("RGBA").save(out, "WEBP", quality=95)
+        elif target == "bmp":
+            _flat(im).save(out, "BMP")
+        elif target == "tiff":
+            im.convert("RGBA" if "A" in im.getbands() else "RGB").save(out, "TIFF")
+        elif target == "gif":
+            _flat(im).save(out, "GIF")
+        elif target == "pdf":
+            _flat(im).save(out, "PDF", resolution=100.0)
+        elif target == "ico":
+            im = im.convert("RGBA")
+            im.thumbnail((256, 256))
+            im.save(out, "ICO", sizes=[(s, s) for s in (16, 32, 48, 64, 128, 256) if s <= max(im.size)] or [(16, 16)])
+        elif target == "sticker":
+            im = im.convert("RGBA")
+            im.thumbnail((512, 512))
+            im.save(out, "WEBP", lossless=True)
+    except Exception as e:
+        logging.error("Pillow: %s", e)
+        raise ConvError("Не удалось сохранить изображение в этом формате.")
+    _check(out)
+    return {"path": out, "send": "sticker" if target == "sticker" else "document"}
+
+
+# ---------- общая точка входа ----------
+def convert(s, src, workdir, target):
+    """s — сессия, src — скачанный файл, target — id цели. Возвращает dict для отправки."""
+    kind, name = s["kind"], s["stem"]
+    if kind == "image":
+        return to_image(src, workdir, name, target, trim=s.get("trim", False))
+    info = probe(src)
+    if target in AUDIO_FMT:
+        if s.get("title") and not info["tags"].get("title"):
+            info["tags"]["title"] = s["title"]
+            info["tags"]["artist"] = s.get("performer") or ""
+        t, p = info["tags"].get("title"), info["tags"].get("artist")
+        res = to_audio(src, workdir, f"{p} - {t}" if (t and p) else (t or name), target, info)
+        return res
+    if kind == "audio":
+        raise ConvError("Этот формат недоступен для аудио.")
+    is_gif = kind == "anim"
+    if target in VIDEO_FMT:
+        return to_video(src, workdir, name, target, info, is_gif)
+    if target == "gif":
+        return to_gif(src, workdir, name, info)
+    if target == "note":
+        return to_note(src, workdir, name, info)
+    if target == "sticker":
+        return to_video_sticker(src, workdir, name, info)
+    if target == "frame":
+        return to_frame(src, workdir, name, info)
+    raise ConvError("Неизвестный формат.")
