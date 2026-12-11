@@ -4,6 +4,7 @@ import re
 import threading
 
 import cards
+import guide
 import packs
 import tags
 import ui
@@ -40,7 +41,28 @@ def on_start(m):
 
 @bot.message_handler(commands=["help"])
 def on_help(m):
-    bot.send_message(m.chat.id, ui.HELP_TEXT)
+    owner = m.from_user.id if m.from_user else 0
+    bot.send_message(m.chat.id, guide.PAGES["1"][1](), reply_markup=guide.help_kb("1", owner))
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("h:"))
+def on_help_page(call):
+    _, page, owner = call.data.split(":")
+    if call.from_user.id != int(owner):
+        return bot.answer_callback_query(call.id, "Это меню другого пользователя", show_alert=True)
+    bot.answer_callback_query(call.id)
+    if page == "x":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        return
+    page = page if page in guide.PAGES else "1"
+    try:
+        bot.edit_message_text(guide.PAGES[page][1](), call.message.chat.id, call.message.message_id,
+                              reply_markup=guide.help_kb(page, owner))
+    except Exception:
+        pass
 
 
 @bot.message_handler(commands=["cache"])

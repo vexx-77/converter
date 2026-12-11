@@ -11,5 +11,10 @@ from util import clear_temp, start_cleanup  # noqa: E402
 if __name__ == "__main__":
     clear_temp()
     start_cleanup()
+    try:
+        from telebot.types import BotCommand
+        bot.set_my_commands([BotCommand("start", "О боте"), BotCommand("help", "Справка по возможностям")])
+    except Exception as e:
+        logging.warning("Не удалось задать меню команд: %s", e)
     logging.info("Бот запущен.")
     bot.infinity_polling(timeout=20, long_polling_timeout=30)
