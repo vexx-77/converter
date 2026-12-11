@@ -176,7 +176,7 @@ def to_audio(src, workdir, name, target, info):
     out = _out(workdir, name, ext)
     args = ["-i", src, "-vn", "-map", "0:a:0", "-map_metadata", "0"] + codec
     if target == "voice":
-        args += ["-ar", "48000", "-t", "3600"]
+        args += ["-ar", "48000"]
     run_ff(args + [out])
     _check(out)
     meta = probe(out)
@@ -240,7 +240,7 @@ def to_video(src, workdir, name, target, info, is_gif=False):
 def to_gif(src, workdir, name, info):
     out = _out(workdir, name, "gif")
     vf = "fps=15,scale='min(480,iw)':-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
-    run_ff(["-i", src, "-t", "15", "-vf", vf, "-loop", "0", out])
+    run_ff(["-i", src, "-vf", vf, "-loop", "0", out])
     _check(out)
     return {"path": out, "send": "animation"}
 
@@ -364,8 +364,6 @@ def to_tgs(src, workdir, name, target):
         total = max(1, anim.lottie_animation_get_totalframe())
         fps = anim.lottie_animation_get_framerate() or 30
         step = max(1, round(fps / 30))
-        if total / fps > 10:
-            raise ConvError("Анимация длиннее 10 секунд, это слишком много.")
         frames = tempfile.mkdtemp(prefix="frames_", dir=workdir)
         white = target == "mp4"           # у MP4 нет прозрачности: фон белый
         for i, fr in enumerate(range(0, total, step)):

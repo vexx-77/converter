@@ -3,6 +3,8 @@ import logging
 import re
 import threading
 
+from telebot import util
+
 import cards
 import guide
 import packs
@@ -23,8 +25,31 @@ def bg(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
 
 
-def is_private(m):
-    return m.chat.type == "private"
+PRIVATE = ["private"]
+
+
+def private_only(call):
+    """Кнопки работают только в личных сообщениях."""
+    return call.message is not None and call.message.chat.type == "private"
+
+
+@bot.message_handler(func=lambda m: m.chat.type != "private", content_types=util.content_type_media)
+def on_group(m):
+    """Бот работает только в личке: из групп и каналов уходит."""
+    logging.info("Выхожу из чата %s (%s)", m.chat.id, m.chat.type)
+    try:
+        bot.leave_chat(m.chat.id)
+    except Exception as e:
+        logging.warning("Не удалось выйти из чата: %s", e)
+
+
+@bot.my_chat_member_handler()
+def on_added(update):
+    if update.chat.type != "private" and update.new_chat_member.status in ("member", "administrator"):
+        try:
+            bot.leave_chat(update.chat.id)
+        except Exception as e:
+            logging.warning("Не удалось выйти из чата: %s", e)
 
 
 def log_user(user, action):
@@ -33,19 +58,19 @@ def log_user(user, action):
 
 
 # ---------- команды ----------
-@bot.message_handler(commands=["start"])
+@bot.message_handler(commands=["start"], chat_types=PRIVATE)
 def on_start(m):
     log_user(m.from_user, "/start")
     bot.send_message(m.chat.id, ui.START_TEXT)
 
 
-@bot.message_handler(commands=["help"])
+@bot.message_handler(commands=["help"], chat_types=PRIVATE)
 def on_help(m):
     owner = m.from_user.id if m.from_user else 0
     bot.send_message(m.chat.id, guide.PAGES["1"][1](), reply_markup=guide.help_kb("1", owner))
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("h:"))
+@bot.callback_query_handler(func=lambda c: private_only(c) and c.data.startswith("h:"))
 def on_help_page(call):
     _, page, owner = call.data.split(":")
     if call.from_user.id != int(owner):
@@ -65,7 +90,7 @@ def on_help_page(call):
         pass
 
 
-@bot.message_handler(commands=["cache"])
+@bot.message_handler(commands=["cache"], chat_types=PRIVATE)
 def on_cache(m):
     if m.from_user.id == ADMIN_ID:
         text, markup = ui.cache_card(*folder_stats())
@@ -73,7 +98,7 @@ def on_cache(m):
 
 
 # ---------- входящие файлы ----------
-@bot.message_handler(content_types=MEDIA)
+@bot.message_handler(content_types=MEDIA, chat_types=PRIVATE)
 def on_media(m):
     if not m.from_user:
         return
@@ -83,17 +108,16 @@ def on_media(m):
     pending.pop((m.chat.id, uid), None)
     s = session_from_message(m, uid)
     if s is None:
-        if is_private(m):
-            if m.content_type == "sticker":
-                bot.reply_to(m, "Анимированные стикеры TGS не поддерживаются.")
-            else:
-                bot.reply_to(m, "Этот тип файла не поддерживается. Список форматов: /help")
+        if m.content_type == "sticker":
+            bot.reply_to(m, "Анимированные стикеры TGS сейчас недоступны на сервере.")
+        else:
+            bot.reply_to(m, "Этот тип файла не поддерживается. Список форматов: /help")
         return
     log_user(m.from_user, f"отправил {s['kind']} ({s.get('ext')})")
     send_card(s)
 
 
-@bot.message_handler(content_types=["text"])
+@bot.message_handler(content_types=["text"], chat_types=PRIVATE)
 def on_text(m):
     if not m.from_user or not m.text:
         return
@@ -129,8 +153,8 @@ def on_text(m):
                 _sticker_card(m, found[0])
             return
 
-    # обычное эмодзи: только короткое сообщение без букв и цифр, и только в личке
-    if is_private(m) and not m.entities and len(text) <= 10 and not any(c.isalnum() for c in text):
+    # обычное эмодзи: только короткое сообщение без букв и цифр
+    if not m.entities and len(text) <= 10 and not any(c.isalnum() for c in text):
         stk = _plain_emoji(text)
         if stk:
             _sticker_card(m, stk)
@@ -155,7 +179,7 @@ def _sticker_card(m, sticker):
     _Msg.sticker = sticker
     s = session_from_message(_Msg, m.from_user.id)
     if s is None:
-        bot.reply_to(m, "Анимированные стикеры и эмодзи (TGS) не поддерживаются.")
+        bot.reply_to(m, "Анимированные стикеры и эмодзи (TGS) сейчас недоступны на сервере.")
         return
     send_card(s)
 
@@ -181,7 +205,7 @@ def _run_convert(s, target):
     show(s, "main", note)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("c:"))
+@bot.callback_query_handler(func=lambda c: private_only(c) and c.data.startswith("c:"))
 def on_card(call):
     _, sid, act = call.data.split(":", 2)
     s = get_session(sid)
@@ -226,7 +250,7 @@ def on_card(call):
         bg(packs.run, s, arg)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("admin:"))
+@bot.callback_query_handler(func=lambda c: private_only(c) and c.data.startswith("admin:"))
 def on_admin(call):
     if call.from_user.id != ADMIN_ID:
         return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
