@@ -131,7 +131,7 @@ def run_ff(args, timeout=None):
 
 def probe(path):
     """Краткая информация о файле через ffprobe; при сбое возвращает пустые значения."""
-    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": None, "has_video": None, "tags": {}}
+    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": None, "has_video": None, "tags": {}, "vcodec": None}
     try:
         p = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
                            capture_output=True, text=True, timeout=30)
@@ -145,6 +145,7 @@ def probe(path):
     info["has_video"] = bool(vids)
     if vids:
         info["width"], info["height"] = vids[0].get("width", 0), vids[0].get("height", 0)
+        info["vcodec"] = vids[0].get("codec_name")
     fmt = data.get("format", {})
     try:
         info["duration"] = float(fmt.get("duration") or 0)
@@ -410,6 +411,91 @@ def _encode_tgs(frames, rate, workdir, name, target):
     _check(out)
     m = probe(out)
     return {"path": out, "send": send, "duration": int(m["duration"]), "width": m["width"], "height": m["height"]}
+
+
+# ---------- элементы стикерпаков и эмодзи-паков ----------
+PACK_MAX = {"regular": 120, "custom_emoji": 200}
+STATIC_LIMIT = 512 * 1024
+VIDEO_LIMIT = 256 * 1024
+TGS_LIMIT = 64 * 1024
+
+
+def pack_static(src, workdir, name, emoji):
+    """WEBP для набора: стикер - большая сторона ровно 512 px, эмодзи - 100x100 с прозрачными полями."""
+    wait_for_memory()
+    try:
+        im = ImageOps.exif_transpose(Image.open(src))
+        im.seek(0) if getattr(im, "is_animated", False) else None
+        im = im.convert("RGBA")
+    except MemoryError:
+        raise ConvError(NO_MEM)
+    except Exception:
+        raise ConvError("Не удалось открыть изображение.")
+    if emoji:
+        im.thumbnail((100, 100), Image.LANCZOS)
+        canvas = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+        canvas.paste(im, ((100 - im.width) // 2, (100 - im.height) // 2))
+        im = canvas
+    else:
+        k = 512 / max(im.size)
+        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    out = _out(workdir, name, "webp")
+    try:
+        im.save(out, "WEBP", lossless=True)
+        for q in (92, 80, 65, 50):
+            if os.path.getsize(out) <= STATIC_LIMIT:
+                break
+            im.save(out, "WEBP", quality=q)
+    finally:
+        del im
+        gc.collect()
+    if os.path.getsize(out) > STATIC_LIMIT:
+        raise ConvError("Картинка не помещается в 512 КБ.")
+    return {"path": out, "format": "static"}
+
+
+def pack_video(src, workdir, name, emoji, info=None):
+    """WEBM VP9 для набора: до 3 секунд, 30 кадров/с, без звука, до 256 КБ, с сохранением прозрачности."""
+    info = info or probe(src)
+    if (src.lower().endswith(".webm") and info.get("vcodec") == "vp9" and info["duration"] <= 3.05
+            and os.path.getsize(src) <= VIDEO_LIMIT
+            and ((emoji and (info["width"], info["height"]) == (100, 100))
+                 or (not emoji and max(info["width"], info["height"]) == 512))):
+        out = _out(workdir, name, "webm")
+        shutil.copyfile(src, out)           # уже подходит, перекодировать незачем
+        return {"path": out, "format": "video"}
+    if emoji:
+        vf = ("fps=30,scale=100:100:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+              "format=yuva420p,pad=100:100:(ow-iw)/2:(oh-ih)/2:color=black@0")
+    else:
+        vf = ("fps=30,scale='if(gt(iw,ih),512,-2)':'if(gt(iw,ih),-2,512)',format=yuva420p")
+    out = _out(workdir, name, "webm")
+    pre = ["-c:v", "libvpx-vp9"] if src.lower().endswith(".webm") else []   # декодер с альфа-каналом
+    for crf in ("30", "38", "46", "54"):
+        run_ff(pre + ["-i", src, "-t", "3", "-an", "-vf", vf, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                      "-b:v", "0", "-crf", crf, "-deadline", "good", "-cpu-used", "5", "-auto-alt-ref", "0", out])
+        if os.path.exists(out) and os.path.getsize(out) <= VIDEO_LIMIT:
+            return {"path": out, "format": "video"}
+    raise ConvError("Анимация не помещается в 256 КБ.")
+
+
+def pack_tgs(src, workdir, name, emoji):
+    if os.path.getsize(src) <= TGS_LIMIT:
+        out = _out(workdir, name, "tgs")
+        shutil.copyfile(src, out)
+        return {"path": out, "format": "animated"}
+    # слишком тяжёлый TGS: рисуем кадры и собираем видео-набор
+    tmp = to_tgs(src, workdir, name + "_t", "webm")
+    return pack_video(tmp["path"], workdir, name, emoji)
+
+
+def pack_item(path, kind, workdir, name, emoji):
+    """kind: image, video или tgs. Возвращает {path, format} для InputSticker."""
+    if kind == "tgs":
+        return pack_tgs(path, workdir, name, emoji)
+    if kind == "video":
+        return pack_video(path, workdir, name, emoji)
+    return pack_static(path, workdir, name, emoji)
 
 
 # ---------- общая точка входа ----------
