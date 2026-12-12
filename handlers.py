@@ -7,6 +7,7 @@ from telebot import util
 
 import cards
 import guide
+import newpack
 import packs
 import tags
 import ui
@@ -90,6 +91,25 @@ def on_help_page(call):
         pass
 
 
+@bot.message_handler(commands=["newpack"], chat_types=PRIVATE)
+def on_newpack(m):
+    log_user(m.from_user, "/newpack")
+    pending.pop((m.chat.id, m.from_user.id), None)
+    newpack.start(m)
+
+
+@bot.message_handler(commands=["cancel"], chat_types=PRIVATE)
+def on_cancel(m):
+    done = newpack.cancel(m.from_user.id)
+    done = bool(pending.pop((m.chat.id, m.from_user.id), None)) or done
+    bot.reply_to(m, "Отменено." if done else "Отменять нечего.")
+
+
+@bot.callback_query_handler(func=lambda c: private_only(c) and c.data.startswith("np:"))
+def on_newpack_cb(call):
+    newpack.on_callback(call)
+
+
 @bot.message_handler(commands=["cache"], chat_types=PRIVATE)
 def on_cache(m):
     if m.from_user.id == ADMIN_ID:
@@ -103,6 +123,8 @@ def on_media(m):
     if not m.from_user:
         return
     uid = m.from_user.id
+    if newpack.take_media(m):
+        return
     if m.content_type in ("photo", "document") and tags.take_cover(m):
         return
     pending.pop((m.chat.id, uid), None)
@@ -121,7 +143,7 @@ def on_media(m):
 def on_text(m):
     if not m.from_user or not m.text:
         return
-    if tags.take_text(m):
+    if newpack.take_text(m) or tags.take_text(m):
         return
     text = m.text.strip()
     if text.startswith("/"):

@@ -117,6 +117,8 @@ def _cleanup_loop():
             if os.path.isdir(TEMP_DIR):
                 for name in os.listdir(TEMP_DIR):
                     path = os.path.join(TEMP_DIR, name)
+                    if name.startswith("pk_"):
+                        continue        # ими управляет newpack
                     if name.startswith("sess_"):
                         if name[5:] not in sessions:
                             remove_path(path)

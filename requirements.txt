@@ -2,3 +2,5 @@ pyTelegramBotAPI>=4.27
 Pillow>=10.0
 rlottie-python>=1.3
 static-ffmpeg>=2.5
+emoji>=2.8
+pyzipper>=0.3.6
